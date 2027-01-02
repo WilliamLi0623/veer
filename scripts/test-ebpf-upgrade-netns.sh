@@ -22,6 +22,9 @@
 #
 # OLD_DIR holds veerd, veerctl and te_tc_classifier.bpf.o of v0.8.1
 # (scripts/ci/fetch-veerd-release.sh v0.8.1 <dir> all).
+#
+# "A hook is never without a program" (B and D) holds only with a bpftool that has
+# "net attach ... prepend". Without it those two checks print SKIP; REQUIRE_PREPEND=1 fails instead.
 set -euo pipefail
 
 [[ "${EUID}" -eq 0 ]] || { echo "ERROR: must run as root." >&2; exit 1; }
@@ -39,6 +42,13 @@ for f in "$BPF_DIR/te_tc_classifier.bpf.o" "$OLD_DIR/te_tc_classifier.bpf.o"; do
 done
 [[ "$("$OLD_DIR/veerd" --version)" == *0.8.1* ]] || { echo "ERROR: $OLD_DIR/veerd is not v0.8.1" >&2; exit 1; }
 mountpoint -q /sys/fs/bpf || { echo "ERROR: /sys/fs/bpf is not mounted" >&2; exit 1; }
+HAVE_PREPEND=0
+[[ "$("$BPFTOOL" net help 2>&1 || true)" != *prepend* ]] || HAVE_PREPEND=1
+if [[ "$HAVE_PREPEND" == 0 && "${REQUIRE_PREPEND:-0}" == 1 ]]; then
+  echo "ERROR: ${BPFTOOL} has no 'net attach ... prepend' and REQUIRE_PREPEND=1" >&2
+  exit 1
+fi
+SKIPPED=0
 
 RT="srv6-lab-up-$$"
 CLI="srv6-lab-upc-$$"
@@ -245,16 +255,18 @@ start_gap() { # start_gap <destination>
   sleep 0.2
 }
 stop_gap() { # stop_gap <label>
-  local sent got net_help
+  local sent got
   sleep 0.2
   kill -INT "$GAP_PID"
   wait "$GAP_PID" 2>/dev/null || true
   GAP_PID=""
   read -r sent got < <(awk '/packets transmitted/{print $1, $4}' "${WORK}/gap.out")
   [[ "${sent:-0}" -gt 20 ]] || fail "$1: no usable gap measurement"
-  net_help="$("$BPFTOOL" net help 2>&1 || true)"
-  if [[ "$net_help" == *prepend* ]]; then
+  if [[ "$HAVE_PREPEND" == 1 ]]; then
     [[ "$got" == 0 ]] || fail "$1: ${got} of ${sent} packets met no classifier"
+  else
+    echo "  SKIP [gap] $1: bpftool has no prepend"
+    SKIPPED=$((SKIPPED + 1))
   fi
   echo "  $1: ${got} of ${sent} packets met no classifier"
 }
@@ -500,4 +512,4 @@ ip netns del "$RT"; OWN_RT=0
 ip netns del "$CLI"; OWN_CLI=0
 snapshot_root_netns "${WORK}/root.after"
 diff -u "${WORK}/root.before" "${WORK}/root.after" || fail "the root netns changed"
-echo "EBPF_UPGRADE_NETNS_ALL_CHECKS_OK"
+echo "EBPF_UPGRADE_NETNS_ALL_CHECKS_OK (${SKIPPED} skipped)"

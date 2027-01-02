@@ -1200,11 +1200,14 @@ fn pqk1_model_check_deep() {
             .and_then(|v| v.parse().ok())
             .unwrap_or(d)
     };
-    run_search(
-        env("VEER_PQK_MC_FAULTS", 2),
-        env("VEER_PQK_MC_DEPTH", 14),
-        8_000,
-    );
+    let (faults, depth) = (env("VEER_PQK_MC_FAULTS", 2), env("VEER_PQK_MC_DEPTH", 14));
+    // F = 2, H = 14 reaches 825 131 states. Smaller bounds, asked for by hand, have no floor.
+    let floor = if faults >= 2 && depth >= 14 {
+        750_000
+    } else {
+        1
+    };
+    run_search(faults, depth, floor);
 }
 
 /// A foreign key written after the all-zero rung blocks the handshake that would start a rotation,

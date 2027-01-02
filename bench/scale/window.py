@@ -19,6 +19,9 @@ from pathlib import Path
 HB_RE = re.compile(r"^te_heartbeat_unix_ms\s+(\d+)", re.M)
 # Sampling ends this long before the earliest target edge (one 100-node sample takes under 2 s).
 SAMPLE_LEAD_MS = 2000
+# How far from a whole number of seconds a window may be. Both ends are read within milliseconds of a
+# 1 s tick, and recorded windows stay within 2 ms; an edge later than this waits for the next one.
+TOLERANCE_MS = 100
 
 
 def read_hb(prom_txt: str) -> int:
@@ -43,7 +46,8 @@ def window_ticks(hb0_ms: float, hb_ms: float) -> int:
 
 def closes_window(hb0_ms: float, hb_ms: float, target: int, period: int) -> bool:
     ticks = window_ticks(hb0_ms, hb_ms)
-    return ticks >= target and ticks % period == 0
+    on_edge = abs(hb_ms - hb0_ms - ticks * 1000) <= TOLERANCE_MS
+    return on_edge and ticks >= target and ticks % period == 0
 
 
 def wait_closing_edge(fetch, hb_of, hb0_ms, target, period, sleep=time.sleep, clock=time.time):
