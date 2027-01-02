@@ -115,6 +115,58 @@ class GateLimit(unittest.TestCase):
             self.assertIn(part, msg)
 
 
+def cut_result(cid="C-N10-demand", mode="demand", polls=180, detect=600, **extra):
+    trace = {"cut_duration_s": 20, "y_polls": polls, "y_lost_o_lsa": False, "observer_detect_ms": detect}
+    return cell_result("cut", duration_s=29.0, id=cid, relay_mode=mode, nodes=10, degree=9,
+                       cut_trace=trace, **extra)
+
+
+def g7_failures(*results):
+    return [f for f in scale.evaluate_gates(list(results)) if "G7" in f]
+
+
+class CutGate(unittest.TestCase):
+    def test_a_good_pair_passes(self):
+        self.assertEqual(g7_failures(cut_result("C-N10-blind", "blind"), cut_result()), [])
+
+    def test_a_cut_cell_without_a_trace_fails(self):
+        for trace in (None, {}):
+            msg = g7_failures(cell_result("cut", cut_trace=trace))
+            self.assertTrue(msg and "no cut trace" in msg[0], msg)
+
+    def test_too_few_successful_polls_fail(self):
+        self.assertEqual(g7_failures(cut_result(polls=100)), [])
+        for polls in (99, 0):
+            self.assertIn("successful polls", g7_failures(cut_result(polls=polls))[0])
+        no_count = cut_result()
+        del no_count["cut_trace"]["y_polls"]
+        self.assertEqual(len(g7_failures(no_count)), 1)
+
+    def test_a_pair_that_cannot_be_compared_fails(self):
+        blind = cut_result("C-N10-blind", "blind")
+        for bad in (dict(blind, cut_trace=None), cut_result("C-N10-blind", "blind", detect=None)):
+            msg = g7_failures(bad, cut_result())
+            self.assertTrue(any("cannot be compared" in f for f in msg), msg)
+
+
+class WindowGate(unittest.TestCase):
+    def test_tolerance(self):
+        for s in (40.0, 40.002, 39.998, 40.09):
+            self.assertTrue(scale.window_is_aligned([s], 4), s)
+        for s in (40.11, 39.6, 40.49, 41.0, 42.0):
+            self.assertFalse(scale.window_is_aligned([40.0, s], 4), s)
+
+    def test_an_unaligned_steady_window_fails(self):
+        def failures(r):
+            return [f for f in scale.evaluate_gates([r]) if "window" in f and "G2 window" in f]
+
+        off = dict(window_aligned=False, window_s_min=40.0, window_s_max=40.4)
+        self.assertEqual(len(failures(cell_result(**off))), 1)
+        self.assertEqual(len(failures(cell_result("wireguard", wg_outer_err_pct=0.1, **off))), 1)
+        self.assertEqual(failures(cell_result(window_aligned=True)), [])
+        self.assertEqual(failures(cell_result("cut", window_aligned=None)), [])
+
+
 class Columns(unittest.TestCase):
     def test_summary_table_shows_the_g2_inputs(self):
         r = cell_result(g2=1.6, duration_s=41.237, g2_signed_pct=-1.6, window_s_min=40.001,

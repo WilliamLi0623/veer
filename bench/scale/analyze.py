@@ -21,6 +21,15 @@ import window as bench_window  # noqa: E402
 
 # G2 limit for steady-state cells, whose windows are whole LSA refresh periods (window.py).
 G2_STEADY_LIMIT_PCT = 1.5
+# How far from a whole number of seconds a node's window may be. Both ends are read within
+# milliseconds of a 1 s tick (window.py); recorded windows stay within 0.002 s.
+WINDOW_TOLERANCE_S = 0.1
+# The cut probe tries the relay's graph about 10 times a second; half of that must have answered.
+G7_MIN_POLLS_PER_S = 5
+
+
+def window_is_aligned(node_durs: list[float], period: int) -> bool:
+    return all(abs(s - round(s)) <= WINDOW_TOLERANCE_S and round(s) % period == 0 for s in node_durs)
 
 PROM_LINE_RE = re.compile(r'^([a-zA-Z_:][a-zA-Z0-9_:]*)(\{[^}]*\})?\s+([-+eE0-9.]+)$')
 
@@ -270,7 +279,7 @@ def analyze_cell(cdir: Path, veerctl: str | None) -> dict:
     window_aligned = (
         None
         if topo in ("cut", "mx-epoch")
-        else all(abs(s - round(s)) < 0.5 and round(s) % period == 0 for s in node_durs)
+        else window_is_aligned(node_durs, period)
     )
 
     est = run_veerctl_estimate(veerctl, cell) if veerctl else None
@@ -433,6 +442,13 @@ def evaluate_gates(results: list[dict]) -> list[str]:
                     f"({g2_inputs(r)})"
                 )
 
+        # The G2 limit and the G5 comparison hold only over whole LSA refresh periods.
+        if topo not in ("cut", "mx-epoch") and r.get("window_aligned") is False:
+            failures.append(
+                f"{cid}: G2 window not a whole number of LSA refresh periods "
+                f"({r.get('window_s_min')}-{r.get('window_s_max')} s)"
+            )
+
         # G3: graph completeness + zero capacity rejects + T=2 EdgeTransport completeness
         if topo not in ("cut", "mx-epoch") and not r["graph_complete"]:
             failures.append(f"{cid}: G3 incomplete /v1/graph (expected {n*(n-1)} edges on all nodes)")
@@ -519,12 +535,19 @@ def evaluate_gates(results: list[dict]) -> list[str]:
                 failures.append(f"{cid}: MX Phase 3 incomplete 10-node graph after rejoin (min={mx.get('phase3_min_edges')})")
 
         # G7: asymmetric cut safety
-        if topo == "cut" and r["cut_trace"]:
+        if topo == "cut":
             ct = r["cut_trace"]
-            if ct.get("y_lost_o_lsa"):
-                failures.append(f"{cid}: G7 Y lost O's LSA during asymmetric cut!")
-            if ct.get("observer_detect_ms") is None:
-                failures.append(f"{cid}: G7 observer never saw O->Y link_down during cut")
+            if not ct:
+                failures.append(f"{cid}: G7 no cut trace, the asymmetric cut was not observed")
+            else:
+                polls = ct.get("y_polls") or 0
+                need = G7_MIN_POLLS_PER_S * int(ct.get("cut_duration_s") or 0)
+                if polls < max(need, 1):
+                    failures.append(f"{cid}: G7 {polls} successful polls of Y during the cut, need {max(need, 1)}")
+                if ct.get("y_lost_o_lsa"):
+                    failures.append(f"{cid}: G7 Y lost O's LSA during asymmetric cut!")
+                if ct.get("observer_detect_ms") is None:
+                    failures.append(f"{cid}: G7 observer never saw O->Y link_down during cut")
 
         # G8: VmHWM memory budget (v0.5 Section 5.1 & v0.6/v0.7 Section 4.3)
         rss_lim = 24.0
@@ -589,10 +612,14 @@ def evaluate_gates(results: list[dict]) -> list[str]:
     for r in results:
         if r["topology"] == "cut" and r["relay_mode"] == "demand":
             blind_id = r["id"].replace("-demand", "-blind")
-            if blind_id != r["id"] and blind_id in by_id and r["cut_trace"] and by_id[blind_id]["cut_trace"]:
-                d_ms = r["cut_trace"].get("observer_detect_ms")
-                b_ms = by_id[blind_id]["cut_trace"].get("observer_detect_ms")
-                if d_ms is not None and b_ms is not None:
+            if blind_id != r["id"] and blind_id in by_id:
+                d_ms = (r["cut_trace"] or {}).get("observer_detect_ms")
+                b_ms = (by_id[blind_id]["cut_trace"] or {}).get("observer_detect_ms")
+                if d_ms is None or b_ms is None:
+                    failures.append(
+                        f"{r['id']}: G7 cut detection cannot be compared with {blind_id} (demand {d_ms}, blind {b_ms})"
+                    )
+                else:
                     tol = max(150.0, b_ms * 0.25)
                     if d_ms > b_ms + tol:
                         failures.append(f"{r['id']}: G7 demand cut detect {d_ms}ms > blind {b_ms}ms + {tol:.0f}ms")
