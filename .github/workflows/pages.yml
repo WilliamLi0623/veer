@@ -7,6 +7,7 @@ on:
     paths:
       - "site/**"
       - "packaging/scripts/install.sh"
+      - "packaging/scripts/restore-pages-repo.sh"
       - "packaging/scripts/write-repo-helpers.sh"
       - "packaging/scripts/build-pages-repo.sh"
       - ".github/workflows/pages.yml"
@@ -66,14 +67,8 @@ jobs:
           rm -rf _site
           mkdir -p _site
 
-          # Preserve signed package repositories from the latest release asset when available.
-          if gh release download --repo "${GITHUB_REPOSITORY}" --pattern "veer-pkg-repo.tar.gz" --dir _tmp_repo 2>/dev/null; then
-            echo "Restoring signed package repository from latest GitHub Release"
-            tar -xzf _tmp_repo/veer-pkg-repo.tar.gz -C _site
-            rm -rf _tmp_repo
-          else
-            echo "No veer-pkg-repo.tar.gz asset in latest release; deploying website only."
-          fi
+          # The deploy replaces the whole site, so this fails instead of going on without the repository.
+          bash packaging/scripts/restore-pages-repo.sh _site packaging/keys
 
           # Refresh static repo helper configs (veer.list, veer.sources, veer.repo, veer.conf,
           # dearmored APT keyring, install.sh, and /packages/index.html) for the active site URL.
@@ -95,16 +90,11 @@ jobs:
               site_url="https://${owner_lower}.github.io/${repo_name}"
             fi
           fi
-          ver=""
-          if [[ -f _site/apt/dists/stable/main/binary-amd64/Packages ]]; then
-            ver="$(awk '/^Version:/{sub(/-.*/,"",$2); print $2; exit}' _site/apt/dists/stable/main/binary-amd64/Packages)"
-          fi
+          ver="$(awk '/^Version:/{sub(/-.*/,"",$2); print $2; exit}' _site/apt/dists/stable/main/binary-amd64/Packages)"
           if [[ -z "$ver" ]]; then
             ver="$(awk -F'"' '/^version = "/{print $2; exit}' Cargo.toml)"
           fi
-          if [[ -d _site/apt ]]; then
-            bash packaging/scripts/write-repo-helpers.sh packaging/keys _site "$site_url" "$ver"
-          fi
+          bash packaging/scripts/write-repo-helpers.sh packaging/keys _site "$site_url" "$ver"
 
           # Overlay interactive 5-language site at root (preserves /packages, /apt, /rpm, /apk, /arch, /install.sh).
           cp -a site/. _site/
@@ -119,10 +109,6 @@ jobs:
         if: steps.smoke_filter.outputs.run_smoke == 'true'
         run: |
           set -euo pipefail
-          if [[ ! -f _site/apt/dists/stable/InRelease ]]; then
-            echo "Skipping install.sh smoke test (no package repo restored)"
-            exit 0
-          fi
           python3 -c "import functools, http.server; http.server.ThreadingHTTPServer(('127.0.0.1', 18080), functools.partial(http.server.SimpleHTTPRequestHandler, directory='_site')).serve_forever()" >/tmp/pages-http.log 2>&1 &
           HTTP_PID=$!
           LOG_DIR="$(mktemp -d)"
