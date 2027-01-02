@@ -42,6 +42,22 @@ fn scripts_run(root: &Path, workflow: &str) -> BTreeSet<String> {
     seen
 }
 
+/// The jobs that the `changes` job can skip. The others run on every pull request.
+fn path_gated_jobs(yml: &str) -> String {
+    let mut jobs: Vec<String> = Vec::new();
+    for line in yml.lines() {
+        if line.starts_with("  ") && !line.starts_with("   ") && line.ends_with(':') {
+            jobs.push(String::new());
+        }
+        if let Some(job) = jobs.last_mut() {
+            job.push_str(line);
+            job.push('\n');
+        }
+    }
+    jobs.retain(|job| job.contains("needs.changes.outputs."));
+    jobs.concat()
+}
+
 #[test]
 fn every_way_of_naming_a_script_is_seen() {
     let text = "bash scripts/a.sh\n./scripts/b.sh\nsudo \"$PWD/scripts/ci/c.py\" x\n\
@@ -69,7 +85,7 @@ fn every_script_ci_runs_is_matched_by_a_path_filter() {
         .flat_map(|(alts, _)| alts.split('|'))
         .map(|a| a.replace('\\', ""))
         .collect();
-    let scripts = scripts_run(&root, &yml);
+    let scripts = scripts_run(&root, &path_gated_jobs(&yml));
     assert!(
         !gates.is_empty() && !scripts.is_empty(),
         "workflow layout changed"
