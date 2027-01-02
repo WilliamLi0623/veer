@@ -1,0 +1,49 @@
+diff --git a/crates/veerd/src/identity_rt.rs b/crates/veerd/src/identity_rt.rs
+index ccf5969..c222b12 100644
+--- a/crates/veerd/src/identity_rt.rs
++++ b/crates/veerd/src/identity_rt.rs
+@@ -989,9 +989,12 @@ impl IdentityRuntime {
+         } else if delta_changed {
+             veer_common::OriginationTrigger::Delta
+         } else {
++            eprintln!("MS {now_ms} {mono_s} None 0 {}", sample_line(&entries));
+             return Vec::new();
+         };
+-        if !lsa_limiter.poll(now_ms, trig).should_send() {
++        let sent = lsa_limiter.poll(now_ms, trig).should_send();
++        eprintln!("MS {now_ms} {mono_s} {trig:?} {} {}", u8::from(sent), sample_line(&entries));
++        if !sent {
+             return Vec::new();
+         }
+         *lsa_seq = lsa_seq.saturating_add(1).max(1);
+@@ -1032,6 +1035,11 @@ impl IdentityRuntime {
+     /// deliberately exempt from the normal MetricLsa limiter, so they must still advance the
+     /// metric anchor or a quick recovery can look unchanged and remain stale remotely.
+     pub(crate) fn record_exempt_metric_anchor(&mut self, entries: &[EdgeLsaEntry], mono_s: u64) {
++        for e in entries {
++            eprintln!("MA {mono_s} {},{},{},{},{},{},{},{},{},{}", e.peer_id.get(), e.flags, e.peer_epoch,
++                e.raw_offset_ns, e.baseline_offset_ns, e.p95_offset_ns, e.jitter_us, e.loss_long_ppm,
++                e.loss_short_ppm, e.residual_mbps_x10);
++        }
+         for e in entries {
+             // A slope measured against another incarnation of the peer says nothing about this one.
+             let slope = self
+@@ -4528,3 +4536,18 @@
+         let _ = std::fs::remove_dir_all(&dir);
+     }
+ }
++
++fn sample_line(entries: &[MetricAdjEntry]) -> String {
++    entries
++        .iter()
++        .map(|m| {
++            format!(
++                "{},{},{},{},{},{},{},{},{},{},{}",
++                m.peer_id.get(), m.flags, m.peer_epoch, m.raw_offset_ns, m.baseline_offset_ns,
++                m.p95_offset_ns, m.jitter_us, m.loss_long_ppm, m.loss_short_ppm,
++                m.residual_mbps_x10, m.baseline_slope_ns_per_s
++            )
++        })
++        .collect::<Vec<_>>()
++        .join(";")
++}
